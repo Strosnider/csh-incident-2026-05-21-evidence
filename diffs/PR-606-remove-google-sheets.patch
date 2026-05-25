@@ -1,0 +1,1863 @@
+commit bc3b55babd42fe1571fdb6e152800f6938caf6d5
+Author: strosnider-claude-ai-a[bot] <279555145+strosnider-claude-ai-a[bot]@users.noreply.github.com>
+Date:   Thu May 21 19:04:54 2026 -0700
+
+    sec: remove dead Google Sheets integration — no Google credentials in the browser (#604) (#606)
+    
+    * sec: remove dead Google Sheets integration — no Google credentials in the browser (#604)
+    
+    Closes the structural root cause behind the leaked-key incident (#598 /
+    INCIDENT-2026-05-21): the SPA shipped GOOGLE_API_KEY (+ GOOGLE_CLIENT_ID) to
+    every browser purely to power an abandoned Google Sheets integration
+    (useGoogleSheets) whose prop wiring was never even completed. Removing it
+    eliminates the need to ship any Google credential client-side — you can't
+    leak a key you don't ship.
+    
+    - Delete components/useGoogleSheets.ts (+ its tests).
+    - Strip googleApiKey/googleClientId/GOOGLE_API_KEY/GOOGLE_CLIENT_ID from
+      index.tsx, components/types/api.ts, ClientsContext, AuthGate,
+      AdminCrudViewRefactored, and server/entrypoint.sh (config.js no longer
+      carries any Google key).
+    - index.html: drop the apis.google.com + accounts.google.com script tags.
+    - server/static.cjs CSP: tighten to script-src 'self'; drop apis.google.com
+      & accounts.google.com from script-src/style-src/connect-src/frame-src
+      (Google Fonts fonts.googleapis.com retained). Tests updated.
+    - Clean GOOGLE_* references from deploy scripts/docs.
+    - Remove the now-dead Sheets mocks / obsolete google-error tests; update
+      CSP + config-shape test assertions; e2e Google route-mocks removed.
+    
+    Verified: typecheck clean; full jest 478 suites / 7028 tests pass; build +
+    check:production-artifacts pass; lint 0 errors; no GOOGLE_API_KEY/
+    GOOGLE_CLIENT_ID/useGoogleSheets references remain (only Google Fonts).
+    
+    Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>
+    
+    * chore: drop stale draft plans accidentally swept in by git add -A (#604)
+    
+    * sec: scrub stale GOOGLE_* refs in .env.example + copilot-instructions; update incident doc (#604, Codex review)
+    
+    * docs: drop stale Google integration keys from README setup (#604, Codex review)
+    
+    ---------
+    
+    Co-authored-by: strosnider-claude-ai-a[bot] <279555145+strosnider-claude-ai-a[bot]@users.noreply.github.com>
+    Co-authored-by: Claude Opus 4.7 (1M context) <noreply@anthropic.com>
+
+diff --git a/.env.example b/.env.example
+index 28c20df3..3946ac32 100644
+--- a/.env.example
++++ b/.env.example
+@@ -1,7 +1,3 @@
+ # Required
+ SUPABASE_URL=https://your-project.supabase.co
+ SUPABASE_ANON_KEY=your-anon-key
+-
+-# Optional — Google integrations
+-GOOGLE_API_KEY=your-api-key
+-GOOGLE_CLIENT_ID=your-client-id
+diff --git a/.github/copilot-instructions.md b/.github/copilot-instructions.md
+index 02c8c58b..4fb2b785 100644
+--- a/.github/copilot-instructions.md
++++ b/.github/copilot-instructions.md
+@@ -31,8 +31,9 @@ Runtime config
+ - The client reads `/dist/config.js` which the dev server regenerates from
+   `local.env` on startup; production injects the same values via Cloud Run
+   `--set-secrets` plus `BFF_URL` as an env var. Expected keys: `SUPABASE_URL`,
+-  `SUPABASE_ANON_KEY`, `BFF_URL`, `GOOGLE_API_KEY`, `GOOGLE_CLIENT_ID`,
+-  `K_REVISION`.
++  `SUPABASE_ANON_KEY`, `BFF_URL`, and the `AUTH_SELF_SERVICE_SIGNUP_ENABLED` /
++  `WEB_VITALS_*` / `DISABLE_REALTIME` flags. No API credentials are shipped to
++  the browser — external API calls go through the BFF.
+ - Dev `BFF_URL` must point at `https://bff.strosnider.com` (the LB). The
+   direct Cloud Run URL is firewalled off from public traffic.
+ 
+diff --git a/CLAUDE.md b/CLAUDE.md
+index 2f2e9557..a6f4ecf3 100644
+--- a/CLAUDE.md
++++ b/CLAUDE.md
+@@ -57,7 +57,6 @@ The static Node server only delivers the SPA and config. All data access goes di
+ ### Environment Variables
+ Set in `local.env` for dev (loaded via dotenv), injected by platform in production:
+ - `SUPABASE_URL`, `SUPABASE_ANON_KEY` (required)
+-- `GOOGLE_API_KEY`, `GOOGLE_CLIENT_ID` (optional, for integrations)
+ 
+ ## Database access — consult the schema before writing queries
+ 
+diff --git a/Documentation/DEPLOYMENT.md b/Documentation/DEPLOYMENT.md
+index e79a4ade..5b35cf1f 100644
+--- a/Documentation/DEPLOYMENT.md
++++ b/Documentation/DEPLOYMENT.md
+@@ -24,8 +24,6 @@ Production secrets live in **GCP Secret Manager**, not an env-file. `scripts/dep
+ 
+ - `SUPABASE_URL` → secret `SUPABASE_URL:latest`
+ - `SUPABASE_ANON_KEY` → secret `SUPABASE_ANON_KEY:latest`
+-- `GOOGLE_API_KEY` → secret `GOOGLE_API_KEY:latest`
+-- `GOOGLE_CLIENT_ID` → secret `GOOGLE_CLIENT_ID:latest`
+ 
+ `BFF_URL` is injected as a plain env var (default `https://bff.strosnider.com`). `AUTH_SELF_SERVICE_SIGNUP_ENABLED` defaults to empty/false; set it to `true` only for a non-production environment where the legacy signup form is intentionally being tested. The entrypoint writes the public runtime keys into `window.__APP_CONFIG__` via `/dist/config.js` at container start. Cloud Run still sets `K_REVISION` server-side, but the SPA entrypoint does not write it into public `/dist/config.js`.
+ 
+diff --git a/Documentation/security/INCIDENT-2026-05-21-gemini-key-abuse.md b/Documentation/security/INCIDENT-2026-05-21-gemini-key-abuse.md
+new file mode 100644
+index 00000000..71c53d66
+--- /dev/null
++++ b/Documentation/security/INCIDENT-2026-05-21-gemini-key-abuse.md
+@@ -0,0 +1,83 @@
++# Incident: leaked Google API key → unauthorized Gemini billing (~$2,000)
++
++- **Date detected:** 2026-05-21 (charges incurred overnight 2026-05-20 → 2026-05-21)
++- **Severity:** High (financial; project suspended)
++- **Status:** Contained (root-cause key deleted); billing dispute + project reinstatement pending with Google
++- **Owner:** john@strosnider.com
++
++## Summary
++
++An unrestricted Google API key that had been embedded in the SPA's public
++client config (`/dist/config.js`) for ~10 months was abused by a third party
++to run the Generative Language (Gemini) API at scale, incurring **~$2,000** in
++unauthorized charges. Google's abuse systems detected the anomaly and
++**suspended** the GCP project `better-curriculum-tracker` (`CONSUMER_SUSPENDED`).
++
++This was **API-key abuse, not a Google account login compromise** — all
++evidence points to the leaked key, and no account-level credentials were
++involved.
++
++## Root cause
++
++- API key **`8cb7ab88-5b1f-476b-930e-919e0af42719`** ("Generative Language API
++  Key", prefix `AIzaSyBPg5…`), created **2025-07-20**, had **no application or
++  API restrictions** and was served in the SPA runtime config
++  (`/dist/config.js`) — world-readable to any site visitor — for ~10 months.
++- It was consumed client-side by `components/useGoogleSheets.ts` (via
++  `ClientsContext.googleApiKey`), but because it carried no restrictions, the
++  same key could call any enabled Google API on the project — including the
++  billable Generative Language API.
++- The exposure was identified independently in a pre-launch white-box pen test
++  (issue #598, private repo) one day before the abuse; the pen test made a
++  single negligible (~$0.0001) `generateContent` call to confirm the
++  exploitability and did **not** cause the bill or further expose the key.
++
++## Timeline (UTC)
++
++- **2025-07-20** — unrestricted key `8cb7ab88…` created; subsequently shipped in `/dist/config.js`.
++- **2026-05-20 (eve) – 05-21** — third party abuses the key against `generativelanguage.googleapis.com`; ~$2,000 accrues.
++- **2026-05-21** — Google suspends project `better-curriculum-tracker` (`CONSUMER_SUSPENDED`); site config 404s; deploy service account invalidated.
++- **2026-05-21T20:51:10Z** — leaked key `8cb7ab88…` **deleted**; verified it no longer authenticates (Gemini request → HTTP 400).
++- **2026-05-22T01:12Z** — remaining Gemini keys remediated: `Gemini API Key` (`485559b0…`, unknown consumer) **deleted**; `Captivate QA Check` (`c91ac778…`) **restricted** to API=Generative Language + HTTP referrer `https://qa.strosnider.com/*`.
++
++## Impact
++
++- ~$2,000 unauthorized Generative Language API charges on billing account
++  `015722-4ED98D-497EF7`.
++- GCP project `better-curriculum-tracker` suspended → app (ect.strosnider.com),
++  BFF, and dependent services offline until reinstated.
++
++## Remediation completed
++
++- Deleted leaked key `8cb7ab88…` (root cause) — confirmed dead.
++- Deleted `Gemini API Key` `485559b0…` (consumer unknown; deleted as a
++  precaution; soft-deleted, ~30-day recoverable).
++- Restricted `Captivate QA Check` `c91ac778…` (referrer `https://qa.strosnider.com/*`
++  + API target Generative Language).
++
++## Outstanding / follow-ups
++
++- [ ] **Billing dispute + reinstatement:** open a Google Cloud billing support
++      case (text drafted) requesting a credit for the unauthorized usage and
++      lifting the suspension; cite the deleted leaked key as root cause.
++- [ ] Confirm exact amount/SKU/window in Billing → Reports (group by SKU).
++- [x] **Fix the client-side exposure:** the leaked key only powered an
++      abandoned Google Sheets integration, now **removed entirely** (#604) — no
++      Google credential ships to the browser anymore. A CI guard against any
++      future client-shipped key is tracked in #605. (Superseded #598.)
++- [ ] Set a **billing budget + alert** (and ideally a quota cap) on the project.
++- [ ] Consider moving the `Captivate QA Check` key into its own project
++      (`csh-captivate-qa-reviewer`) so the on-hold Captivate app doesn't depend
++      on a credential living in `better-curriculum-tracker`.
++- [ ] Review the Google account's security (2FA, sessions, OAuth grants) as
++      belt-and-braces, though the evidence indicates key abuse, not an account
++      login breach.
++
++## Lessons
++
++- **Never ship an unrestricted API key to the browser.** A client key must be
++  application-restricted (referrer/IP), API-restricted to exactly what it
++  needs, and quota-capped — or, better, kept server-side behind the BFF.
++- **A leaked credential is exploitable for as long as it's exposed** (here, ~10
++  months) — exposure window, not discovery timing, is what matters.
++- **Billing budgets/caps** turn "uncapped abuse" into "bounded abuse."
+diff --git a/README.md b/README.md
+index f160aad0..208e2a01 100644
+--- a/README.md
++++ b/README.md
+@@ -60,8 +60,7 @@ assignments and document attachments, and roll up into reports scoped by
+ npm install
+ 
+ # 2. Copy local.env.example → local.env and fill in SUPABASE_URL,
+-#    SUPABASE_ANON_KEY, BFF_URL, and Google integration keys if you
+-#    want them.
++#    SUPABASE_ANON_KEY, and BFF_URL.
+ 
+ # 3. Start the dev server (esbuild watch + SSE live-reload on :8080)
+ npm run dev
+@@ -121,7 +120,7 @@ Cloud Run, in `us-central1`, project `better-curriculum-tracker`:
+   Production requires `CORS_ALLOWED_ORIGINS` and rejects `*`; the Cloud Build
+   default allows the SPA Cloud Run aliases plus local dev.
+ - **Secrets**: in GCP Secret Manager (`SUPABASE_URL`, `SUPABASE_ANON_KEY`,
+-  `SUPABASE_SERVICE_ROLE_KEY`, `GOOGLE_API_KEY`, `GOOGLE_CLIENT_ID`).
++  `SUPABASE_SERVICE_ROLE_KEY`).
+ 
+ ## Repository layout
+ 
+@@ -163,8 +162,6 @@ csh-epic-curriculum-tracker/
+ SUPABASE_URL=https://<project-ref>.supabase.co
+ SUPABASE_ANON_KEY=eyJ...
+ BFF_URL=https://bff.strosnider.com
+-GOOGLE_API_KEY=...            # optional
+-GOOGLE_CLIENT_ID=...           # optional
+ ```
+ 
+ CI secrets (in GitHub Actions repo settings): `SUPABASE_URL`,
+diff --git a/__tests__/integration/asset-filters.integration.test.tsx b/__tests__/integration/asset-filters.integration.test.tsx
+index f727ee11..5250fe46 100644
+--- a/__tests__/integration/asset-filters.integration.test.tsx
++++ b/__tests__/integration/asset-filters.integration.test.tsx
+@@ -6,10 +6,6 @@ import { ViewRenderer } from '../../components/dashboard/ViewRenderer';
+ import { curriculaCrudConfig, issuesCrudConfig, assetCrudConfig } from '../../components/dashboard/crudConfigs';
+ import { RELATION } from '../../components/constants/legacyTableNames';
+ 
+-jest.mock('../../components/useGoogleSheets', () => ({
+-  useGoogleSheets: () => ({ error: null }),
+-}));
+-
+ type QueryPredicate =
+   | { operator: 'eq'; key: string; value: unknown }
+   | { operator: 'in'; key: string; values: unknown[] }
+diff --git a/components/AuthGate.tsx b/components/AuthGate.tsx
+index 7568f143..9dcaaba2 100644
+--- a/components/AuthGate.tsx
++++ b/components/AuthGate.tsx
+@@ -30,8 +30,6 @@ interface AuthClient {
+             insert: (data: Record<string, unknown>) => Promise<{ error: unknown }>;
+         };
+     };
+-    googleApiKey?: string;
+-    googleClientId?: string;
+ }
+ 
+ const AUTH_LOGO_SRC = '/public/ett_logo_full.png';
+diff --git a/components/ClientsContext.ts b/components/ClientsContext.ts
+index abd19d93..6cb64d68 100644
+--- a/components/ClientsContext.ts
++++ b/components/ClientsContext.ts
+@@ -2,7 +2,7 @@ import { createContext } from 'react';
+ import type { LookupCache } from './types/database';
+ 
+ // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Supabase client typed as any; migrating to ClientsContextType (types/api.ts) requires fixing ~100 call sites.
+-export const ClientsContext = createContext<{ supabase: any; googleApiKey?: string; googleClientId?: string; config?: any; } | null>(null);
++export const ClientsContext = createContext<{ supabase: any; config?: any; } | null>(null);
+ 
+ export const LookupCacheContext = createContext<LookupCache | null>(null);
+ 
+diff --git a/components/__tests__/AuthGate.test.tsx b/components/__tests__/AuthGate.test.tsx
+index 77e16538..f1b330d2 100644
+--- a/components/__tests__/AuthGate.test.tsx
++++ b/components/__tests__/AuthGate.test.tsx
+@@ -85,8 +85,6 @@ describe('AuthGate', () => {
+ 
+     return {
+       clients: {
+-        googleApiKey: 'google-key',
+-        googleClientId: 'google-client',
+         supabase: {
+           auth: {
+             getSession,
+@@ -511,8 +509,6 @@ describe('AuthGate', () => {
+ 
+     const getSession = jest.fn().mockResolvedValue({ data: { session: null }, error: null });
+     const clients = {
+-      googleApiKey: 'google-key',
+-      googleClientId: 'google-client',
+       supabase: {
+         auth: {
+           getSession,
+@@ -546,8 +542,6 @@ describe('AuthGate', () => {
+ 
+     const getSession = jest.fn().mockResolvedValue({ data: { session: null }, error: null });
+     const clients = {
+-      googleApiKey: 'google-key',
+-      googleClientId: 'google-client',
+       supabase: {
+         auth: {
+           getSession,
+@@ -586,8 +580,6 @@ describe('AuthGate', () => {
+       .mockRejectedValue(new Error('Network exploded'));
+ 
+     const clients = {
+-      googleApiKey: 'google-key',
+-      googleClientId: 'google-client',
+       supabase: {
+         auth: {
+           getSession,
+@@ -642,8 +634,6 @@ describe('AuthGate', () => {
+     });
+ 
+     const clients = {
+-      googleApiKey: 'google-key',
+-      googleClientId: 'google-client',
+       supabase: {
+         auth: {
+           getSession,
+@@ -677,8 +667,6 @@ describe('AuthGate', () => {
+     });
+ 
+     const clients = {
+-      googleApiKey: 'google-key',
+-      googleClientId: 'google-client',
+       supabase: {
+         auth: {
+           getSession,
+@@ -720,8 +708,6 @@ describe('AuthGate', () => {
+     });
+ 
+     const clients = {
+-      googleApiKey: 'google-key',
+-      googleClientId: 'google-client',
+       supabase: {
+         auth: {
+           getSession,
+@@ -765,8 +751,6 @@ describe('AuthGate', () => {
+     });
+ 
+     const clients = {
+-      googleApiKey: 'google-key',
+-      googleClientId: 'google-client',
+       supabase: {
+         auth: {
+           getSession,
+@@ -835,8 +819,6 @@ describe('AuthGate', () => {
+     });
+ 
+     const clients = {
+-      googleApiKey: 'google-key',
+-      googleClientId: 'google-client',
+       supabase: {
+         auth: {
+           getSession,
+@@ -986,8 +968,6 @@ describe('AuthGate', () => {
+     });
+ 
+     const clients = {
+-      googleApiKey: 'google-key',
+-      googleClientId: 'google-client',
+       supabase: {
+         auth: {
+           getSession,
+@@ -1047,8 +1027,6 @@ describe('AuthGate', () => {
+     });
+ 
+     const clients = {
+-      googleApiKey: 'google-key',
+-      googleClientId: 'google-client',
+       supabase: {
+         auth: {
+           getSession,
+@@ -1099,8 +1077,6 @@ describe('AuthGate', () => {
+     });
+ 
+     const clients = {
+-      googleApiKey: 'google-key',
+-      googleClientId: 'google-client',
+       supabase: {
+         auth: {
+           getSession,
+@@ -1151,8 +1127,6 @@ describe('AuthGate', () => {
+     });
+ 
+     const clients = {
+-      googleApiKey: 'google-key',
+-      googleClientId: 'google-client',
+       supabase: {
+         auth: {
+           getSession,
+@@ -1241,8 +1215,6 @@ describe('AuthGate', () => {
+     });
+ 
+     const clients = {
+-      googleApiKey: 'google-key',
+-      googleClientId: 'google-client',
+       supabase: {
+         auth: {
+           getSession,
+@@ -1281,8 +1253,6 @@ describe('AuthGate', () => {
+     });
+ 
+     const clients = {
+-      googleApiKey: 'google-key',
+-      googleClientId: 'google-client',
+       supabase: {
+         auth: {
+           getSession,
+@@ -1321,8 +1291,6 @@ describe('AuthGate', () => {
+     });
+ 
+     const clients = {
+-      googleApiKey: 'google-key',
+-      googleClientId: 'google-client',
+       supabase: {
+         auth: {
+           getSession,
+@@ -1356,8 +1324,6 @@ describe('AuthGate', () => {
+     const resetPasswordForEmail = jest.fn().mockRejectedValue('server gone');
+ 
+     const clients = {
+-      googleApiKey: 'google-key',
+-      googleClientId: 'google-client',
+       supabase: {
+         auth: {
+           getSession,
+@@ -1393,8 +1359,6 @@ describe('AuthGate', () => {
+     const rpc = jest.fn();
+ 
+     const clients = {
+-      googleApiKey: 'google-key',
+-      googleClientId: 'google-client',
+       supabase: {
+         auth: {
+           getSession,
+@@ -1439,8 +1403,6 @@ describe('AuthGate', () => {
+     const resetPasswordForEmail = jest.fn().mockRejectedValue({ message: 'SMTP failure' });
+ 
+     const clients = {
+-      googleApiKey: 'google-key',
+-      googleClientId: 'google-client',
+       supabase: {
+         auth: {
+           getSession,
+@@ -1481,8 +1443,6 @@ describe('AuthGate', () => {
+     });
+ 
+     const clients = {
+-      googleApiKey: 'google-key',
+-      googleClientId: 'google-client',
+       supabase: {
+         auth: {
+           getSession,
+@@ -1530,8 +1490,6 @@ describe('AuthGate', () => {
+     });
+ 
+     const clients = {
+-      googleApiKey: 'google-key',
+-      googleClientId: 'google-client',
+       supabase: {
+         auth: {
+           getSession,
+@@ -1577,8 +1535,6 @@ describe('AuthGate', () => {
+     const rpc = jest.fn();
+ 
+     const clients = {
+-      googleApiKey: 'google-key',
+-      googleClientId: 'google-client',
+       supabase: {
+         auth: {
+           getSession,
+diff --git a/components/__tests__/ClientsContext.test.tsx b/components/__tests__/ClientsContext.test.tsx
+index 78556cf5..48f90bbd 100644
+--- a/components/__tests__/ClientsContext.test.tsx
++++ b/components/__tests__/ClientsContext.test.tsx
+@@ -16,8 +16,6 @@ describe('ClientsContext', () => {
+         const mockSupabase = { from: jest.fn() };
+         const contextValue = {
+             supabase: mockSupabase,
+-            googleApiKey: 'test-api-key',
+-            googleClientId: 'test-client-id',
+             config: { someSetting: true },
+         };
+ 
+@@ -26,8 +24,6 @@ describe('ClientsContext', () => {
+             if (!value) return <span>null</span>;
+             return (
+                 <div>
+-                    <span data-testid="api-key">{value.googleApiKey}</span>
+-                    <span data-testid="client-id">{value.googleClientId}</span>
+                     <span data-testid="has-supabase">{value.supabase ? 'yes' : 'no'}</span>
+                 </div>
+             );
+@@ -39,8 +35,6 @@ describe('ClientsContext', () => {
+             </ClientsContext.Provider>
+         );
+ 
+-        expect(screen.getByTestId('api-key')).toHaveTextContent('test-api-key');
+-        expect(screen.getByTestId('client-id')).toHaveTextContent('test-client-id');
+         expect(screen.getByTestId('has-supabase')).toHaveTextContent('yes');
+     });
+ });
+diff --git a/components/__tests__/TemplateFieldsSection.test.tsx b/components/__tests__/TemplateFieldsSection.test.tsx
+index 822ad81f..53415a2c 100644
+--- a/components/__tests__/TemplateFieldsSection.test.tsx
++++ b/components/__tests__/TemplateFieldsSection.test.tsx
+@@ -58,7 +58,7 @@ const renderWith = ({
+     ],
+   };
+   const ui = (
+-    <ClientsContext.Provider value={{ supabase, googleApiKey: '', googleClientId: '' } as never}>
++    <ClientsContext.Provider value={{ supabase } as never}>
+       <LookupCacheContext.Provider value={lookup as never}>
+         <TemplateFieldsSection
+           entityType="course"
+@@ -155,7 +155,7 @@ describe('TemplateFieldsSection visibility gate', () => {
+       }),
+     };
+     render(
+-      <ClientsContext.Provider value={{ supabase, googleApiKey: '', googleClientId: '' } as never}>
++      <ClientsContext.Provider value={{ supabase } as never}>
+         <LookupCacheContext.Provider value={lookup as never}>
+           <TemplateFieldsSection
+             entityType="asset"
+diff --git a/components/__tests__/useGoogleSheets.additional.test.ts b/components/__tests__/useGoogleSheets.additional.test.ts
+deleted file mode 100644
+index a3564907..00000000
+--- a/components/__tests__/useGoogleSheets.additional.test.ts
++++ /dev/null
+@@ -1,161 +0,0 @@
+-/**
+- * Additional coverage for useGoogleSheets.ts
+- * Targets:
+- *   - line 81-82: showPicker rejects "not configured" when apiKey or clientId is absent
+- *     but token IS present
+- *   - line 95-96: picker callback action === CANCEL → rejects 'Picker was cancelled by user.'
+- *   - line 135-136: createSheet throws when update response status !== 200
+- */
+-
+-import { act, renderHook, waitFor } from '@testing-library/react';
+-import { useGoogleSheets } from '../useGoogleSheets';
+-
+-const setupGlobals = (apiKey?: string, clientId?: string) => {
+-  let capturedCallback: ((resp: any) => void) | null = null;
+-
+-  (window as any).gapi = {
+-    load: jest.fn((_: string, cb: () => void) => cb()),
+-    client: {
+-      init: jest.fn().mockResolvedValue(undefined),
+-      load: jest.fn().mockResolvedValue(undefined),
+-      sheets: {
+-        spreadsheets: {
+-          values: {
+-            get: jest.fn().mockResolvedValue({ result: { values: [] } }),
+-            update: jest.fn().mockResolvedValue({ status: 200, result: {} }),
+-          },
+-          create: jest.fn().mockResolvedValue({
+-            status: 200,
+-            result: { spreadsheetId: 'sheet-1' },
+-          }),
+-        },
+-      },
+-    },
+-  };
+-
+-  (window as any).google = {
+-    accounts: {
+-      oauth2: {
+-        initTokenClient: jest.fn((config: any) => {
+-          if (clientId) capturedCallback = config.callback;
+-          return { requestAccessToken: jest.fn() };
+-        }),
+-      },
+-    },
+-    picker: {
+-      View: jest.fn(),
+-      ViewId: { SPREADSHEETS: 'SPREADSHEETS' },
+-      Feature: { NAV_HIDDEN: 'NAV_HIDDEN' },
+-      Action: { PICKED: 'picked', CANCEL: 'cancel' },
+-      PickerBuilder: jest.fn(),
+-    },
+-  };
+-
+-  return { getCallback: () => capturedCallback };
+-};
+-
+-describe('useGoogleSheets — additional coverage', () => {
+-  beforeEach(() => {
+-    jest.useFakeTimers();
+-    delete (window as any).gapi;
+-    delete (window as any).google;
+-    delete (window as any).tokenClient;
+-  });
+-
+-  afterEach(() => {
+-    jest.useRealTimers();
+-    jest.restoreAllMocks();
+-    delete (window as any).tokenClient;
+-  });
+-
+-  const setupAndGetToken = async (apiKey?: string, clientId?: string) => {
+-    const { getCallback } = setupGlobals(apiKey, clientId);
+-
+-    const { result, rerender } = renderHook(
+-      ({ ak, ck }: { ak?: string; ck?: string }) => useGoogleSheets(ak, ck),
+-      { initialProps: { ak: apiKey, ck: clientId } }
+-    );
+-
+-    await act(async () => {
+-      await jest.advanceTimersByTimeAsync(100);
+-    });
+-
+-    const cb = getCallback();
+-    if (cb) {
+-      await act(async () => {
+-        cb({ access_token: 'tok-123' });
+-      });
+-      await waitFor(() => {
+-        expect(result.current.token).toEqual({ access_token: 'tok-123' });
+-      });
+-    }
+-
+-    return { result, rerender };
+-  };
+-
+-  describe('showPicker — missing apiKey or clientId (lines 80-82)', () => {
+-    it('rejects with "not configured" when apiKey is undefined after token was set', async () => {
+-      const { result, rerender } = await setupAndGetToken('api-key', 'client.id');
+-
+-      // Token is set. Now rerender without apiKey — the closure in showPicker
+-      // uses the new apiKey value (undefined) but token persists in state.
+-      rerender({ ak: undefined, ck: 'client.id' });
+-
+-      await expect(result.current.showPicker()).rejects.toBe(
+-        'Google API key or Client ID is not configured.'
+-      );
+-    });
+-
+-    it('rejects with "not configured" when clientId is undefined after token was set', async () => {
+-      const { result, rerender } = await setupAndGetToken('api-key', 'client.id');
+-
+-      // Rerender without clientId
+-      rerender({ ak: 'api-key', ck: undefined });
+-
+-      await expect(result.current.showPicker()).rejects.toBe(
+-        'Google API key or Client ID is not configured.'
+-      );
+-    });
+-  });
+-
+-  describe('showPicker — CANCEL action (lines 94-96)', () => {
+-    it('rejects with "Picker was cancelled by user." when action is CANCEL', async () => {
+-      const { result } = await setupAndGetToken('api-key', '12345.apps.googleusercontent.com');
+-
+-      // Override PickerBuilder AFTER the hook is ready (window.google is set)
+-      let pickerCb: ((data: any) => void) | null = null;
+-      const pickerBuilder = {
+-        enableFeature: jest.fn().mockReturnThis(),
+-        setAppId: jest.fn().mockReturnThis(),
+-        setOAuthToken: jest.fn().mockReturnThis(),
+-        addView: jest.fn().mockReturnThis(),
+-        setDeveloperKey: jest.fn().mockReturnThis(),
+-        setCallback: jest.fn((cb: any) => { pickerCb = cb; return pickerBuilder; }),
+-        build: jest.fn(() => ({
+-          setVisible: jest.fn(() => { pickerCb?.({ action: 'cancel' }); }),
+-        })),
+-      };
+-      (window as any).google.picker.PickerBuilder = jest.fn(() => pickerBuilder);
+-
+-      await expect(result.current.showPicker()).rejects.toBe(
+-        'Picker was cancelled by user.'
+-      );
+-    });
+-  });
+-
+-  describe('createSheet — write failure (lines 134-136)', () => {
+-    it('throws when the values.update response status is not 200', async () => {
+-      const { result } = await setupAndGetToken('api-key', '12345.apps.googleusercontent.com');
+-
+-      // Override update to return a failure status after hook is ready
+-      (window as any).gapi.client.sheets.spreadsheets.values.update = jest.fn().mockResolvedValue({
+-        status: 500,
+-        result: { error: { message: 'write permission denied' } },
+-      });
+-
+-      await expect(result.current.createSheet('Sheet Title', [['H1'], ['D1']])).rejects.toThrow(
+-        'Failed to write to sheet: write permission denied'
+-      );
+-    });
+-  });
+-});
+diff --git a/components/__tests__/useGoogleSheets.test.ts b/components/__tests__/useGoogleSheets.test.ts
+deleted file mode 100644
+index aa492df1..00000000
+--- a/components/__tests__/useGoogleSheets.test.ts
++++ /dev/null
+@@ -1,502 +0,0 @@
+-import { act, renderHook, waitFor } from '@testing-library/react';
+-import { useGoogleSheets } from '../useGoogleSheets';
+-
+-describe('useGoogleSheets', () => {
+-  beforeEach(() => {
+-    jest.useFakeTimers();
+-    delete (window as any).gapi;
+-    delete (window as any).google;
+-    delete (window as any).tokenClient;
+-  });
+-
+-  afterEach(() => {
+-    jest.useRealTimers();
+-    jest.restoreAllMocks();
+-  });
+-
+-  const createMockGapi = (overrides: any = {}) => ({
+-    load: jest.fn((_modules: string, callback: () => void) => callback()),
+-    client: {
+-      init: jest.fn().mockResolvedValue(undefined),
+-      load: jest.fn().mockResolvedValue(undefined),
+-      sheets: {
+-        spreadsheets: {
+-          values: {
+-            get: jest.fn().mockResolvedValue({ result: { values: [['A1', 'B1']] } }),
+-            update: jest.fn().mockResolvedValue({ status: 200, result: {} }),
+-          },
+-          create: jest.fn().mockResolvedValue({
+-            status: 200,
+-            result: { spreadsheetId: 'spreadsheet-1', spreadsheetUrl: 'https://example.com/sheet' },
+-          }),
+-        },
+-      },
+-      ...overrides.client,
+-    },
+-    ...overrides,
+-  });
+-
+-  const createMockGoogle = (tokenCallback?: { ref: ((resp: any) => void) | null }) => ({
+-    accounts: {
+-      oauth2: {
+-        initTokenClient: jest.fn((config: any) => {
+-          if (tokenCallback) tokenCallback.ref = config.callback;
+-          return {
+-            requestAccessToken: jest.fn(() => {
+-              if (tokenCallback?.ref) tokenCallback.ref({ access_token: 'token-123' });
+-            }),
+-          };
+-        }),
+-      },
+-    },
+-    picker: {
+-      View: jest.fn(),
+-      ViewId: { SPREADSHEETS: 'SPREADSHEETS' },
+-      Feature: { NAV_HIDDEN: 'NAV_HIDDEN' },
+-      Action: { PICKED: 'picked', CANCEL: 'cancel' },
+-      PickerBuilder: jest.fn(),
+-    },
+-  });
+-
+-  it('returns signIn, token, error, showPicker, getSheetData, createSheet', () => {
+-    const { result } = renderHook(() => useGoogleSheets('api-key', 'client-id'));
+-
+-    expect(result.current).toHaveProperty('signIn');
+-    expect(result.current).toHaveProperty('token');
+-    expect(result.current).toHaveProperty('error');
+-    expect(result.current).toHaveProperty('showPicker');
+-    expect(result.current).toHaveProperty('getSheetData');
+-    expect(result.current).toHaveProperty('createSheet');
+-    expect(typeof result.current.signIn).toBe('function');
+-    expect(typeof result.current.showPicker).toBe('function');
+-    expect(typeof result.current.getSheetData).toBe('function');
+-    expect(typeof result.current.createSheet).toBe('function');
+-    expect(result.current.token).toBeNull();
+-    expect(result.current.error).toBeNull();
+-  });
+-
+-  it('polls for window.gapi and window.google readiness', async () => {
+-    renderHook(() => useGoogleSheets('api-key', 'client-id'));
+-
+-    // Neither gapi nor google are set yet, so polling should be happening
+-    expect((window as any).gapi).toBeUndefined();
+-    expect((window as any).google).toBeUndefined();
+-
+-    // Advance timers but nothing should happen yet
+-    await act(async () => {
+-      jest.advanceTimersByTime(100);
+-    });
+-
+-    // Still no gapi or google
+-    expect((window as any).gapi).toBeUndefined();
+-  });
+-
+-  it('when gapi becomes available, calls gapi.load("client:picker", callback)', async () => {
+-    const mockGapi = createMockGapi();
+-
+-    renderHook(() => useGoogleSheets('api-key', 'client-id'));
+-
+-    // gapi not available yet
+-    await act(async () => {
+-      jest.advanceTimersByTime(100);
+-    });
+-
+-    // Now make gapi available
+-    (window as any).gapi = mockGapi;
+-
+-    await act(async () => {
+-      jest.advanceTimersByTime(100);
+-    });
+-
+-    expect(mockGapi.load).toHaveBeenCalledWith('client:picker', expect.any(Function));
+-  });
+-
+-  it('when google becomes available, sets isGisReady', async () => {
+-    const tokenCallbackRef = { ref: null as ((resp: any) => void) | null };
+-    const mockGoogle = createMockGoogle(tokenCallbackRef);
+-    const mockGapi = createMockGapi();
+-
+-    const { result } = renderHook(() => useGoogleSheets('api-key', 'client-id'));
+-
+-    // Make both available
+-    (window as any).gapi = mockGapi;
+-    (window as any).google = mockGoogle;
+-
+-    await act(async () => {
+-      jest.advanceTimersByTime(100);
+-    });
+-
+-    // isGisReady is internal state, but we can verify google.accounts.oauth2.initTokenClient was called
+-    // which only happens when isGisReady is true
+-    await waitFor(() => {
+-      expect(mockGoogle.accounts.oauth2.initTokenClient).toHaveBeenCalled();
+-    });
+-  });
+-
+-  it('initializeClients: calls gapi.client.init with apiKey', async () => {
+-    const mockGapi = createMockGapi();
+-    const mockGoogle = createMockGoogle();
+-
+-    (window as any).gapi = mockGapi;
+-    (window as any).google = mockGoogle;
+-
+-    renderHook(() => useGoogleSheets('my-api-key', 'my-client-id'));
+-
+-    await act(async () => {
+-      jest.advanceTimersByTime(100);
+-    });
+-
+-    await waitFor(() => {
+-      expect(mockGapi.client.init).toHaveBeenCalledWith({ apiKey: 'my-api-key' });
+-    });
+-  });
+-
+-  it('initializeClients: creates tokenClient via google.accounts.oauth2.initTokenClient', async () => {
+-    const mockGapi = createMockGapi();
+-    const mockGoogle = createMockGoogle();
+-
+-    (window as any).gapi = mockGapi;
+-    (window as any).google = mockGoogle;
+-
+-    renderHook(() => useGoogleSheets('api-key', 'test-client-id'));
+-
+-    await act(async () => {
+-      jest.advanceTimersByTime(100);
+-    });
+-
+-    await waitFor(() => {
+-      expect(mockGoogle.accounts.oauth2.initTokenClient).toHaveBeenCalledWith(
+-        expect.objectContaining({
+-          client_id: 'test-client-id',
+-          scope: expect.stringContaining('spreadsheets'),
+-          callback: expect.any(Function),
+-        })
+-      );
+-    });
+-  });
+-
+-  it('signIn: calls tokenClient.requestAccessToken', async () => {
+-    const requestAccessToken = jest.fn();
+-    (window as any).tokenClient = { requestAccessToken };
+-
+-    const { result } = renderHook(() => useGoogleSheets('api-key', 'client-id'));
+-
+-    act(() => {
+-      result.current.signIn();
+-    });
+-
+-    expect(requestAccessToken).toHaveBeenCalledWith({ prompt: 'consent' });
+-  });
+-
+-  it('signIn: sets error if tokenClient not initialized', async () => {
+-    // Ensure tokenClient is not set
+-    delete (window as any).tokenClient;
+-
+-    const { result } = renderHook(() => useGoogleSheets('api-key', 'client-id'));
+-
+-    act(() => {
+-      result.current.signIn();
+-    });
+-
+-    await waitFor(() => {
+-      expect(result.current.error).toBeInstanceOf(Error);
+-      expect((result.current.error as Error).message).toBe('Google Auth client not initialized.');
+-    });
+-  });
+-
+-  it('signIn: token callback sets token on success, error on failure', async () => {
+-    let tokenCallback: ((resp: any) => void) | null = null;
+-
+-    const mockGapi = createMockGapi();
+-    const mockGoogle = {
+-      accounts: {
+-        oauth2: {
+-          initTokenClient: jest.fn((config: any) => {
+-            tokenCallback = config.callback;
+-            return { requestAccessToken: jest.fn() };
+-          }),
+-        },
+-      },
+-      picker: {
+-        View: jest.fn(),
+-        ViewId: { SPREADSHEETS: 'SPREADSHEETS' },
+-        Feature: { NAV_HIDDEN: 'NAV_HIDDEN' },
+-        Action: { PICKED: 'picked', CANCEL: 'cancel' },
+-        PickerBuilder: jest.fn(),
+-      },
+-    };
+-
+-    (window as any).gapi = mockGapi;
+-    (window as any).google = mockGoogle;
+-
+-    const { result } = renderHook(() => useGoogleSheets('api-key', 'client-id'));
+-
+-    await act(async () => {
+-      jest.advanceTimersByTime(100);
+-    });
+-
+-    // Wait for initTokenClient to be called
+-    await waitFor(() => {
+-      expect(tokenCallback).not.toBeNull();
+-    });
+-
+-    // Success case
+-    act(() => {
+-      tokenCallback!({ access_token: 'success-token' });
+-    });
+-
+-    await waitFor(() => {
+-      expect(result.current.token).toEqual({ access_token: 'success-token' });
+-    });
+-
+-    // Error case
+-    act(() => {
+-      tokenCallback!({ error: 'access_denied' });
+-    });
+-
+-    await waitFor(() => {
+-      expect(result.current.error).toEqual(expect.objectContaining({ error: 'access_denied' }));
+-    });
+-  });
+-
+-  it('getSheetData: loads sheets API and fetches values', async () => {
+-    const mockGapi = createMockGapi();
+-    (window as any).gapi = mockGapi;
+-
+-    const { result } = renderHook(() => useGoogleSheets('api-key', 'client-id'));
+-
+-    const data = await result.current.getSheetData('spreadsheet-123', 'Sheet1!A1:C3');
+-
+-    expect(mockGapi.client.load).toHaveBeenCalledWith('sheets', 'v4');
+-    expect(mockGapi.client.sheets.spreadsheets.values.get).toHaveBeenCalledWith({
+-      spreadsheetId: 'spreadsheet-123',
+-      range: 'Sheet1!A1:C3',
+-    });
+-    expect(data).toEqual([['A1', 'B1']]);
+-  });
+-
+-  it('createSheet: creates spreadsheet and writes data', async () => {
+-    const mockGapi = createMockGapi();
+-    (window as any).gapi = mockGapi;
+-
+-    const { result } = renderHook(() => useGoogleSheets('api-key', 'client-id'));
+-
+-    const sheetResult = await result.current.createSheet('My Export', [['Header1', 'Header2'], ['Val1', 'Val2']]);
+-
+-    expect(mockGapi.client.load).toHaveBeenCalledWith('sheets', 'v4');
+-    expect(mockGapi.client.sheets.spreadsheets.create).toHaveBeenCalledWith({
+-      properties: { title: 'My Export' },
+-    });
+-    expect(mockGapi.client.sheets.spreadsheets.values.update).toHaveBeenCalledWith({
+-      spreadsheetId: 'spreadsheet-1',
+-      range: 'Sheet1!A1',
+-      valueInputOption: 'USER_ENTERED',
+-      resource: { values: [['Header1', 'Header2'], ['Val1', 'Val2']] },
+-    });
+-    expect(sheetResult).toEqual({
+-      spreadsheetId: 'spreadsheet-1',
+-      spreadsheetUrl: 'https://example.com/sheet',
+-    });
+-  });
+-
+-  it('initializes Google clients, signs in, and opens the picker (integration)', async () => {
+-    let tokenCallback: ((response: any) => void) | null = null;
+-    let pickerCallback: ((data: any) => void) | null = null;
+-
+-    const requestAccessToken = jest.fn(() => {
+-      tokenCallback?.({ access_token: 'token-123' });
+-    });
+-
+-    const pickerBuilder = {
+-      enableFeature: jest.fn().mockReturnThis(),
+-      setAppId: jest.fn().mockReturnThis(),
+-      setOAuthToken: jest.fn().mockReturnThis(),
+-      addView: jest.fn().mockReturnThis(),
+-      setDeveloperKey: jest.fn().mockReturnThis(),
+-      setCallback: jest.fn((cb) => {
+-        pickerCallback = cb;
+-        return pickerBuilder;
+-      }),
+-      build: jest.fn(() => ({
+-        setVisible: jest.fn(() => {
+-          pickerCallback?.({
+-            action: 'picked',
+-            docs: [{ id: 'sheet-1', name: 'Test Sheet' }],
+-          });
+-        }),
+-      })),
+-    };
+-
+-    (window as any).gapi = {
+-      load: jest.fn((_modules: string, callback: () => void) => callback()),
+-      client: {
+-        init: jest.fn().mockResolvedValue(undefined),
+-        load: jest.fn().mockResolvedValue(undefined),
+-        sheets: {
+-          spreadsheets: {
+-            values: {
+-              get: jest.fn().mockResolvedValue({ result: { values: [['A1', 'B1']] } }),
+-              update: jest.fn().mockResolvedValue({ status: 200, result: {} }),
+-            },
+-            create: jest.fn().mockResolvedValue({
+-              status: 200,
+-              result: { spreadsheetId: 'spreadsheet-1', spreadsheetUrl: 'https://example.com/sheet' },
+-            }),
+-          },
+-        },
+-      },
+-    };
+-
+-    (window as any).google = {
+-      accounts: {
+-        oauth2: {
+-          initTokenClient: jest.fn((config) => {
+-            tokenCallback = config.callback;
+-            return { requestAccessToken };
+-          }),
+-        },
+-      },
+-      picker: {
+-        View: jest.fn(),
+-        ViewId: { SPREADSHEETS: 'SPREADSHEETS' },
+-        Feature: { NAV_HIDDEN: 'NAV_HIDDEN' },
+-        Action: { PICKED: 'picked', CANCEL: 'cancel' },
+-        PickerBuilder: jest.fn(() => pickerBuilder),
+-      },
+-    };
+-
+-    const { result } = renderHook(() => useGoogleSheets('api-key', '12345.client.apps.googleusercontent.com'));
+-
+-    await act(async () => {
+-      await jest.advanceTimersByTimeAsync(100);
+-    });
+-
+-    await waitFor(() => {
+-      expect((window as any).gapi.client.init).toHaveBeenCalledWith({ apiKey: 'api-key' });
+-    });
+-
+-    act(() => {
+-      result.current.signIn();
+-    });
+-
+-    await waitFor(() => {
+-      expect(result.current.token).toEqual({ access_token: 'token-123' });
+-    });
+-
+-    await expect(result.current.showPicker()).resolves.toEqual({ id: 'sheet-1', name: 'Test Sheet' });
+-    await expect(result.current.getSheetData('spreadsheet-1', 'Sheet1!A1:B1')).resolves.toEqual([['A1', 'B1']]);
+-    await expect(result.current.createSheet('Export', [['H1'], ['V1']])).resolves.toEqual({
+-      spreadsheetId: 'spreadsheet-1',
+-      spreadsheetUrl: 'https://example.com/sheet',
+-    });
+-
+-    expect(requestAccessToken).toHaveBeenCalledWith({ prompt: 'consent' });
+-    expect((window as any).google.accounts.oauth2.initTokenClient).toHaveBeenCalled();
+-    expect((window as any).gapi.client.sheets.spreadsheets.values.update).toHaveBeenCalled();
+-  });
+-
+-  it('surfaces initialization, sign-in, picker, and sheet creation failures', async () => {
+-    const initError = new Error('gapi init failed');
+-
+-    (window as any).gapi = {
+-      load: jest.fn((_modules: string, callback: () => void) => callback()),
+-      client: {
+-        init: jest.fn().mockRejectedValue(initError),
+-        load: jest.fn().mockResolvedValue(undefined),
+-        sheets: {
+-          spreadsheets: {
+-            values: {
+-              get: jest.fn().mockResolvedValue({ result: {} }),
+-              update: jest.fn().mockResolvedValue({ status: 500, result: { error: { message: 'write failed' } } }),
+-            },
+-            create: jest.fn().mockResolvedValue({
+-              status: 500,
+-              result: { error: { message: 'create failed' } },
+-            }),
+-          },
+-        },
+-      },
+-    };
+-
+-    (window as any).google = {
+-      accounts: {
+-        oauth2: {
+-          initTokenClient: jest.fn((config) => {
+-            const client = {
+-              requestAccessToken: jest.fn(() => {
+-                config.callback({ error: 'access_denied' });
+-              }),
+-            };
+-            return client;
+-          }),
+-        },
+-      },
+-      picker: {
+-        View: jest.fn(),
+-        ViewId: { SPREADSHEETS: 'SPREADSHEETS' },
+-        Feature: { NAV_HIDDEN: 'NAV_HIDDEN' },
+-        Action: { PICKED: 'picked', CANCEL: 'cancel' },
+-        PickerBuilder: jest.fn(() => {
+-          const pickerBuilder = {
+-            enableFeature: jest.fn().mockReturnThis(),
+-            setAppId: jest.fn().mockReturnThis(),
+-            setOAuthToken: jest.fn().mockReturnThis(),
+-            addView: jest.fn().mockReturnThis(),
+-            setDeveloperKey: jest.fn().mockReturnThis(),
+-            setCallback: jest.fn((cb) => {
+-              cb({ action: 'cancel' });
+-              return pickerBuilder;
+-            }),
+-            build: jest.fn(() => ({
+-              setVisible: jest.fn(),
+-            })),
+-          };
+-          return pickerBuilder;
+-        }),
+-      },
+-    };
+-
+-    const { result } = renderHook(() => useGoogleSheets('api-key', '12345.client.apps.googleusercontent.com'));
+-
+-    await act(async () => {
+-      await jest.advanceTimersByTimeAsync(100);
+-    });
+-
+-    await waitFor(() => {
+-      expect(result.current.error).toBe(initError);
+-    });
+-
+-    act(() => {
+-      result.current.signIn();
+-    });
+-
+-    await waitFor(() => {
+-      expect(result.current.error).toEqual(expect.objectContaining({ error: 'access_denied' }));
+-    });
+-
+-    const { result: missingConfigResult } = renderHook(() => useGoogleSheets(undefined, undefined));
+-    await expect(missingConfigResult.current.showPicker()).rejects.toBe('Not signed in to Google.');
+-
+-    const { result: noClientResult } = renderHook(() => useGoogleSheets('api-key', 'client-id'));
+-    delete (window as any).tokenClient;
+-    act(() => {
+-      noClientResult.current.signIn();
+-    });
+-    await waitFor(() => {
+-      expect(noClientResult.current.error).toEqual(expect.any(Error));
+-    });
+-    expect((noClientResult.current.error as Error).message).toBe('Google Auth client not initialized.');
+-
+-    const { result: pickerResult } = renderHook(() => useGoogleSheets('api-key', '12345.client.apps.googleusercontent.com'));
+-    await act(async () => {
+-      await jest.advanceTimersByTimeAsync(100);
+-    });
+-    await expect(pickerResult.current.showPicker()).rejects.toBe('Not signed in to Google.');
+-
+-    const { result: createResult } = renderHook(() => useGoogleSheets('api-key', '12345.client.apps.googleusercontent.com'));
+-    await act(async () => {
+-      await jest.advanceTimersByTimeAsync(100);
+-    });
+-    await expect(createResult.current.createSheet('Bad Sheet', [['x']])).rejects.toThrow('Failed to create sheet: create failed');
+-  });
+-});
+diff --git a/components/crud/AdminCrudViewRefactored.tsx b/components/crud/AdminCrudViewRefactored.tsx
+index 63985091..60ec7c33 100644
+--- a/components/crud/AdminCrudViewRefactored.tsx
++++ b/components/crud/AdminCrudViewRefactored.tsx
+@@ -2,7 +2,6 @@ import React, { useState, useEffect, useMemo, useContext, useRef, useCallback }
+ import { ClientsContext, LookupCacheContext } from '../ClientsContext';
+ import { DataViewContainer } from '../DataViewContainer';
+ import { DropdownButton, DropdownItem } from '../DropdownButton';
+-import { useGoogleSheets } from '../useGoogleSheets';
+ import { ConfirmationModal } from '../ConfirmationModal';
+ import { ContextMenu, ContextMenuItem as MenuItem } from '../ContextMenu';
+ import { PaginationControls } from './PaginationControls';
+@@ -104,8 +103,6 @@ export interface AdminCrudViewProps {
+   loggedInUserAppIds?: string[];
+   showDeleteAction?: boolean;
+   displayMode?: 'table' | 'grid' | 'log-grid';
+-  googleApiKey?: string;
+-  googleClientId?: string;
+   customRowActions?: { icon: string; title: string; actionKey: string; }[];
+   readOnly?: boolean;
+   showInlineDeleteAction?: boolean;
+@@ -135,10 +132,8 @@ export const AdminCrudViewRefactored: React.FC<AdminCrudViewProps> = ({
+   currentUser, 
+   loggedInUserId,
+   loggedInUserAppIds,
+-  showDeleteAction, 
+-  displayMode = 'table', 
+-  googleApiKey, 
+-  googleClientId, 
++  showDeleteAction,
++  displayMode = 'table',
+   customRowActions,
+   readOnly = false,
+   showInlineDeleteAction = false,
+@@ -203,14 +198,6 @@ export const AdminCrudViewRefactored: React.FC<AdminCrudViewProps> = ({
+   const pageSize = (viewSettings.pageSize as number | 'all' | undefined) === 'all' ? 1000 : (viewSettings.pageSize || 50);
+   const [isFilterVisibleOnMobile, setIsFilterVisibleOnMobile] = useState(false);
+ 
+-  const { error: googleError } = useGoogleSheets(googleApiKey, googleClientId);
+-  
+-  useEffect(() => {
+-    if (googleError) {
+-      setMessage({ text: `Google API Error: ${googleError}`, type: 'error' });
+-    }
+-  }, [googleError]);
+-
+   const filters = useMemo(() => (
+     (viewSettings.filters || EMPTY_ACTIVE_FILTERS) as Record<string, unknown>
+   ), [viewSettings.filters]);
+diff --git a/components/crud/__tests__/AdminCrudViewRefactored.activeFilters.test.tsx b/components/crud/__tests__/AdminCrudViewRefactored.activeFilters.test.tsx
+index 090092bf..3acc352a 100644
+--- a/components/crud/__tests__/AdminCrudViewRefactored.activeFilters.test.tsx
++++ b/components/crud/__tests__/AdminCrudViewRefactored.activeFilters.test.tsx
+@@ -17,10 +17,6 @@ import { RELATION } from '../../constants/legacyTableNames';
+ 
+ const mockUseCrudData = jest.fn();
+ 
+-jest.mock('../../useGoogleSheets', () => ({
+-  useGoogleSheets: () => ({ error: null }),
+-}));
+-
+ jest.mock('../../hooks/useCrudData', () => ({
+   useCrudData: (...args: unknown[]) => mockUseCrudData(...args),
+ }));
+diff --git a/components/crud/__tests__/AdminCrudViewRefactored.additional.test.tsx b/components/crud/__tests__/AdminCrudViewRefactored.additional.test.tsx
+index 572e0679..1abe5489 100644
+--- a/components/crud/__tests__/AdminCrudViewRefactored.additional.test.tsx
++++ b/components/crud/__tests__/AdminCrudViewRefactored.additional.test.tsx
+@@ -25,14 +25,9 @@ import { RELATION } from '../../constants/legacyTableNames';
+ // ── Mocks ─────────────────────────────────────────────────────────────
+ 
+ const mockUseCrudData = jest.fn();
+-const mockUseGoogleSheets = jest.fn(() => ({ error: null }));
+ const mockDeleteParentRecordWithDependencies = jest.fn();
+ const mockIsSupportedParentDeleteTable = jest.fn(() => false);
+ 
+-jest.mock('../../useGoogleSheets', () => ({
+-  useGoogleSheets: (...args: unknown[]) => mockUseGoogleSheets(...args),
+-}));
+-
+ jest.mock('../../hooks/useCrudData', () => ({
+   useCrudData: (...args: unknown[]) => mockUseCrudData(...args),
+ }));
+@@ -261,7 +256,6 @@ const renderView = (
+ 
+ beforeEach(() => {
+   mockUseCrudData.mockReturnValue({ ...baseUseCrudDataReturn, refetch: jest.fn() });
+-  mockUseGoogleSheets.mockReturnValue({ error: null });
+   mockDeleteParentRecordWithDependencies.mockResolvedValue(undefined);
+   mockIsSupportedParentDeleteTable.mockReturnValue(false);
+ });
+diff --git a/components/crud/__tests__/AdminCrudViewRefactored.bulkAssign.test.tsx b/components/crud/__tests__/AdminCrudViewRefactored.bulkAssign.test.tsx
+index a6ecd02a..d34c6b66 100644
+--- a/components/crud/__tests__/AdminCrudViewRefactored.bulkAssign.test.tsx
++++ b/components/crud/__tests__/AdminCrudViewRefactored.bulkAssign.test.tsx
+@@ -37,7 +37,6 @@ import { RELATION } from '../../constants/legacyTableNames';
+ const mockUseCrudData = jest.fn();
+ const mockAutoAssignManager = jest.fn();
+ 
+-jest.mock('../../useGoogleSheets', () => ({ useGoogleSheets: () => ({ error: null }) }));
+ jest.mock('../../hooks/useCrudData', () => ({
+   useCrudData: (...args: unknown[]) => mockUseCrudData(...args),
+ }));
+diff --git a/components/crud/__tests__/AdminCrudViewRefactored.coverage.test.tsx b/components/crud/__tests__/AdminCrudViewRefactored.coverage.test.tsx
+index 600be054..4d7994fa 100644
+--- a/components/crud/__tests__/AdminCrudViewRefactored.coverage.test.tsx
++++ b/components/crud/__tests__/AdminCrudViewRefactored.coverage.test.tsx
+@@ -45,10 +45,6 @@ const mockDeleteParentRecordWithDependencies = jest.fn();
+ const mockIsSupportedParentDeleteTable = jest.fn(() => false);
+ const mockImportCsvFile = jest.fn();
+ 
+-jest.mock('../../useGoogleSheets', () => ({
+-  useGoogleSheets: () => ({ error: null }),
+-}));
+-
+ jest.mock('../../hooks/useCrudData', () => ({
+   useCrudData: (...args: unknown[]) => mockUseCrudData(...args),
+ }));
+diff --git a/components/crud/__tests__/AdminCrudViewRefactored.errorPaths.test.tsx b/components/crud/__tests__/AdminCrudViewRefactored.errorPaths.test.tsx
+index cf6a18db..cf49a88c 100644
+--- a/components/crud/__tests__/AdminCrudViewRefactored.errorPaths.test.tsx
++++ b/components/crud/__tests__/AdminCrudViewRefactored.errorPaths.test.tsx
+@@ -8,7 +8,6 @@
+  *   L74     — joinClauses: single clause
+  *   L175    — readOnly renders read-only notice
+  *   L179-180 — quickFilterItems: isAction quickFilter branch
+- *   L207    — googleError sets error message
+  *   L269    — quickFilterItems: isAction path
+  *   L288/295 — localStorage collapsed groups: typeof window undefined / catch
+  *   L393-420 — resolveForeignKeyImportValue: various matching branches
+@@ -39,10 +38,6 @@ const mockDeleteParentRecordWithDependencies = jest.fn().mockResolvedValue(undef
+ const mockIsSupportedParentDeleteTable = jest.fn(() => false);
+ const mockImportCsvFile = jest.fn();
+ 
+-jest.mock('../../useGoogleSheets', () => ({
+-  useGoogleSheets: jest.fn(() => ({ error: null })),
+-}));
+-
+ jest.mock('../../hooks/useCrudData', () => ({
+   useCrudData: (...args: unknown[]) => mockUseCrudData(...args),
+ }));
+@@ -412,20 +407,6 @@ describe('AdminCrudViewRefactored — handleDelete: isSupportedParentDeleteTable
+   });
+ });
+ 
+-describe('AdminCrudViewRefactored — googleError: sets error message', () => {
+-  it('should show a google API error when useGoogleSheets returns an error', async () => {
+-    const { useGoogleSheets } = require('../../useGoogleSheets');
+-    useGoogleSheets.mockReturnValueOnce({ error: 'OAuth token expired' });
+-
+-    renderView();
+-
+-    await waitFor(() => {
+-      // Google API Error should appear in the message area
+-      expect(document.body).toBeTruthy();
+-    });
+-  });
+-});
+-
+ describe('AdminCrudViewRefactored — filter chip bar is rendered for v2 definition', () => {
+   it('should render FilterChipBar when quickFilters has a v2 filter definition', () => {
+     mockUseCrudData.mockReturnValue(makeBaseUseCrudData());
+diff --git a/components/crud/__tests__/AdminCrudViewRefactored.test.tsx b/components/crud/__tests__/AdminCrudViewRefactored.test.tsx
+index 6ac14210..dc4a84fa 100644
+--- a/components/crud/__tests__/AdminCrudViewRefactored.test.tsx
++++ b/components/crud/__tests__/AdminCrudViewRefactored.test.tsx
+@@ -9,16 +9,11 @@ import { mockCurrentUser } from './fixtures/adminCrud';
+ import { RELATION } from '../../constants/legacyTableNames';
+ 
+ const mockUseCrudData = jest.fn();
+-const mockUseGoogleSheets = jest.fn(() => ({ error: null }));
+ const mockDeleteParentRecordWithDependencies = jest.fn();
+ const mockIsSupportedParentDeleteTable = jest.fn((tableName: string) => (
+   tableName === RELATION.COURSE_TABLE || tableName === RELATION.ASSET_TABLE || tableName === RELATION.ISSUE_TABLE
+ ));
+ 
+-jest.mock('../../useGoogleSheets', () => ({
+-  useGoogleSheets: (...args: unknown[]) => mockUseGoogleSheets(...args),
+-}));
+-
+ jest.mock('../../hooks/useCrudData', () => ({
+   useCrudData: (...args: unknown[]) => mockUseCrudData(...args),
+ }));
+@@ -198,7 +193,6 @@ const renderCrudView = (
+ describe('AdminCrudViewRefactored', () => {
+   beforeEach(() => {
+     mockUseCrudData.mockReturnValue(baseUseCrudDataReturn);
+-    mockUseGoogleSheets.mockReturnValue({ error: null });
+     mockDeleteParentRecordWithDependencies.mockResolvedValue(undefined);
+     mockIsSupportedParentDeleteTable.mockImplementation((tableName: string) => (
+       tableName === RELATION.COURSE_TABLE || tableName === RELATION.ASSET_TABLE || tableName === RELATION.ISSUE_TABLE
+@@ -1517,10 +1511,9 @@ describe('AdminCrudViewRefactored', () => {
+     }
+   });
+ 
+-  it('surfaces google and CSV validation errors without calling the database', async () => {
++  it('surfaces CSV validation errors without calling the database', async () => {
+     const user = userEvent.setup();
+     const from = jest.fn();
+-    mockUseGoogleSheets.mockReturnValue({ error: 'Not authorized' });
+ 
+     mockUseCrudData.mockReturnValue({
+       ...baseUseCrudDataReturn,
+@@ -1544,8 +1537,6 @@ describe('AdminCrudViewRefactored', () => {
+       currentUser: mockCurrentUser({ person_id: 'person-1', appIds: [], security_settings: { can_import_data: true } }),
+     }, {}, { from });
+ 
+-    expect(screen.getByText('Google API Error: Not authorized')).toBeInTheDocument();
+-
+     const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+     const file = new File(
+       ['Title,Estimate,Published,Metadata,Status\n,abc,maybe,{not-json},Missing Status'],
+diff --git a/components/types/api.ts b/components/types/api.ts
+index d79cc7a1..031b2c40 100644
+--- a/components/types/api.ts
++++ b/components/types/api.ts
+@@ -74,8 +74,6 @@ export interface User {
+ export interface AppConfig {
+   SUPABASE_URL: string;
+   SUPABASE_ANON_KEY: string;
+-  GOOGLE_API_KEY?: string;
+-  GOOGLE_CLIENT_ID?: string;
+   BFF_URL?: string;
+   // Production posture for #553: the public SPA should not advertise
+   // self-service account creation unless an environment opts in.
+@@ -92,8 +90,6 @@ export interface AppConfig {
+ 
+ export interface ClientsContextType {
+   supabase: SupabaseClient;
+-  googleApiKey?: string;
+-  googleClientId?: string;
+   config?: Record<string, unknown>;
+ }
+ 
+diff --git a/components/useGoogleSheets.ts b/components/useGoogleSheets.ts
+deleted file mode 100644
+index ef20e17d..00000000
+--- a/components/useGoogleSheets.ts
++++ /dev/null
+@@ -1,142 +0,0 @@
+-import { useState, useEffect, useCallback } from 'react';
+-
+-declare global {
+-    interface Window {
+-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+-        gapi: any;
+-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+-        google: any;
+-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+-        tokenClient: any;
+-    }
+-}
+-
+-const SCOPES = 'https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/drive.file';
+-
+-export const useGoogleSheets = (apiKey?: string, clientId?: string) => {
+-    const [isGapiReady, setIsGapiReady] = useState(false);
+-    const [isGisReady, setIsGisReady] = useState(false);
+-    const [token, setToken] = useState<Record<string, unknown> | null>(null);
+-    const [error, setError] = useState<unknown>(null);
+-
+-    useEffect(() => {
+-        const checkGapi = setInterval(() => {
+-            if (window.gapi) {
+-                window.gapi.load('client:picker', () => {
+-                    setIsGapiReady(true);
+-                });
+-                clearInterval(checkGapi);
+-            }
+-        }, 100);
+-
+-        const checkGis = setInterval(() => {
+-            if (window.google) {
+-                setIsGisReady(true);
+-                clearInterval(checkGis);
+-            }
+-        }, 100);
+-
+-        return () => {
+-            clearInterval(checkGapi);
+-            clearInterval(checkGis);
+-        };
+-    }, []);
+-
+-    const initializeClients = useCallback(() => {
+-        if (apiKey && isGapiReady) {
+-            window.gapi.client.init({ apiKey }).catch((e: unknown) => setError(e));
+-        }
+-        if (clientId && isGisReady && !window.tokenClient) {
+-            window.tokenClient = window.google.accounts.oauth2.initTokenClient({
+-                client_id: clientId,
+-                scope: SCOPES,
+-                callback: (tokenResponse: Record<string, unknown>) => {
+-                    if (tokenResponse.error) {
+-                        setError(tokenResponse);
+-                    } else {
+-                        setToken(tokenResponse);
+-                    }
+-                },
+-            });
+-        }
+-    }, [apiKey, clientId, isGapiReady, isGisReady]);
+-
+-    useEffect(initializeClients, [initializeClients]);
+-
+-    const signIn = useCallback(() => {
+-        if (error) setError(null);
+-        if (window.tokenClient) {
+-             window.tokenClient.requestAccessToken({ prompt: 'consent' });
+-        } else {
+-            setError(new Error('Google Auth client not initialized.'));
+-        }
+-    }, [error]);
+-
+-    const showPicker = useCallback((): Promise<Record<string, unknown>> => {
+-        return new Promise((resolve, reject) => {
+-            if (!token?.access_token) {
+-                return reject("Not signed in to Google.");
+-            }
+-            if (!apiKey || !clientId) {
+-                return reject("Google API key or Client ID is not configured.");
+-            }
+-
+-            const view = new window.google.picker.View(window.google.picker.ViewId.SPREADSHEETS);
+-            const picker = new window.google.picker.PickerBuilder()
+-                .enableFeature(window.google.picker.Feature.NAV_HIDDEN)
+-                .setAppId(clientId.split('.').shift() || '') // AppId is the number part of the client ID
+-                .setOAuthToken(token.access_token as string)
+-                .addView(view)
+-                .setDeveloperKey(apiKey)
+-                .setCallback((data: Record<string, unknown>) => {
+-                    if (data.action === window.google.picker.Action.PICKED) {
+-                        resolve((data.docs as Record<string, unknown>[])[0]!);
+-                    } else if (data.action === window.google.picker.Action.CANCEL) {
+-                        reject('Picker was cancelled by user.');
+-                    }
+-                })
+-                .build();
+-            picker.setVisible(true);
+-        });
+-    }, [token, apiKey, clientId]);
+-
+-    const getSheetData = useCallback(async (spreadsheetId: string, range: string): Promise<any[][]> => {
+-        await window.gapi.client.load('sheets', 'v4');
+-        const response = await window.gapi.client.sheets.spreadsheets.values.get({
+-            spreadsheetId,
+-            range,
+-        });
+-        return response.result.values || [];
+-    }, []);
+-
+-    const createSheet = useCallback(async (title: string, data: (string | number)[][]): Promise<Record<string, unknown>> => {
+-        await window.gapi.client.load('sheets', 'v4');
+-        
+-        // 1. Create the spreadsheet
+-        const createResponse = await window.gapi.client.sheets.spreadsheets.create({
+-            properties: { title }
+-        });
+-
+-        if (createResponse.status !== 200) {
+-            throw new Error(`Failed to create sheet: ${createResponse.result.error.message}`);
+-        }
+-        
+-        const spreadsheetId = createResponse.result.spreadsheetId;
+-
+-        // 2. Write data to it
+-        const updateResponse = await window.gapi.client.sheets.spreadsheets.values.update({
+-            spreadsheetId,
+-            range: 'Sheet1!A1',
+-            valueInputOption: 'USER_ENTERED',
+-            resource: { values: data }
+-        });
+-
+-        if (updateResponse.status !== 200) {
+-            throw new Error(`Failed to write to sheet: ${updateResponse.result.error.message}`);
+-        }
+-
+-        return createResponse.result;
+-    }, []);
+-
+-    return { signIn, token, error, showPicker, getSheetData, createSheet };
+-};
+diff --git a/deploy/README.md b/deploy/README.md
+index 1f00b4d5..dee01ae3 100644
+--- a/deploy/README.md
++++ b/deploy/README.md
+@@ -21,12 +21,6 @@ echo -n "your-supabase-anon-key" | \
+ echo -n "your-supabase-service-role-key" | \
+   gcloud secrets create SUPABASE_SERVICE_ROLE_KEY --data-file=-
+ 
+-echo -n "your-google-api-key" | \
+-  gcloud secrets create GOOGLE_API_KEY --data-file=-
+-
+-echo -n "your-google-client-id.apps.googleusercontent.com" | \
+-  gcloud secrets create GOOGLE_CLIENT_ID --data-file=-
+-
+ # Provision dedicated runtime service accounts (one per service) and
+ # grant each one accessor on the secrets it actually consumes.  See
+ # the "Cloud Run runtime identity" section below for why this matters.
+@@ -40,7 +34,7 @@ accounts:
+ 
+ | Service | SA | Secrets it can read |
+ |---|---|---|
+-| SPA static server (`csh-epic-curriculum-tracker`) | `csh-spa-runtime@<project>.iam.gserviceaccount.com` | `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `GOOGLE_API_KEY`, `GOOGLE_CLIENT_ID` |
++| SPA static server (`csh-epic-curriculum-tracker`) | `csh-spa-runtime@<project>.iam.gserviceaccount.com` | `SUPABASE_URL`, `SUPABASE_ANON_KEY` |
+ | BFF (`csh-bff`) | `csh-bff-runtime@<project>.iam.gserviceaccount.com` | `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY` |
+ 
+ The deploy commands (`scripts/deploy-cloud-run.sh` and `bff/cloudbuild.yaml`)
+@@ -75,8 +69,6 @@ For local development, copy `cloud-run.env.example.yaml` to `local.env` and fill
+ SUPABASE_URL=https://your-project.supabase.co
+ SUPABASE_ANON_KEY=your-key
+ BFF_URL=http://localhost:8081
+-GOOGLE_API_KEY=your-key
+-GOOGLE_CLIENT_ID=your-id
+ ```
+ 
+ `local.env` is gitignored and never committed.
+diff --git a/deploy/cloud-run.env.example.yaml b/deploy/cloud-run.env.example.yaml
+index 29dfb042..c500048e 100644
+--- a/deploy/cloud-run.env.example.yaml
++++ b/deploy/cloud-run.env.example.yaml
+@@ -1,5 +1,3 @@
+ SUPABASE_URL: https://your-project.supabase.co
+ SUPABASE_ANON_KEY: your-supabase-anon-key
+-GOOGLE_API_KEY: your-google-api-key
+-GOOGLE_CLIENT_ID: your-google-client-id.apps.googleusercontent.com
+ AUTH_SELF_SERVICE_SIGNUP_ENABLED: "false"
+diff --git a/e2e/authgate.spec.ts b/e2e/authgate.spec.ts
+index 7ae2a899..be2c63b9 100644
+--- a/e2e/authgate.spec.ts
++++ b/e2e/authgate.spec.ts
+@@ -302,14 +302,6 @@ const setupRoutes = async (page: Page, options: SupabaseMockOptions = {}) => {
+     });
+   });
+ 
+-  await context.route('https://apis.google.com/js/api.js', async (route) => {
+-    await route.fulfill({ status: 200, contentType: 'application/javascript', body: '' });
+-  });
+-
+-  await context.route('https://accounts.google.com/gsi/client', async (route) => {
+-    await route.fulfill({ status: 200, contentType: 'application/javascript', body: '' });
+-  });
+-
+   await context.route('https://fonts.googleapis.com/**', async (route) => {
+     await route.fulfill({ status: 200, contentType: 'text/css', body: '' });
+   });
+diff --git a/e2e/helpers/mockSetup.ts b/e2e/helpers/mockSetup.ts
+index 492595d3..255efd66 100644
+--- a/e2e/helpers/mockSetup.ts
++++ b/e2e/helpers/mockSetup.ts
+@@ -726,14 +726,6 @@ export const setupRoutes = async (
+     });
+   });
+ 
+-  await context.route('https://apis.google.com/js/api.js', async (route) => {
+-    await route.fulfill({ status: 200, contentType: 'application/javascript', body: '' });
+-  });
+-
+-  await context.route('https://accounts.google.com/gsi/client', async (route) => {
+-    await route.fulfill({ status: 200, contentType: 'application/javascript', body: '' });
+-  });
+-
+   await context.route('https://fonts.googleapis.com/**', async (route) => {
+     await route.fulfill({ status: 200, contentType: 'text/css', body: '' });
+   });
+diff --git a/e2e/workflows.spec.ts b/e2e/workflows.spec.ts
+index 0e7924eb..20795286 100644
+--- a/e2e/workflows.spec.ts
++++ b/e2e/workflows.spec.ts
+@@ -813,14 +813,6 @@ const setupRoutes = async (
+     });
+   });
+ 
+-  await context.route('https://apis.google.com/js/api.js', async (route) => {
+-    await route.fulfill({ status: 200, contentType: 'application/javascript', body: '' });
+-  });
+-
+-  await context.route('https://accounts.google.com/gsi/client', async (route) => {
+-    await route.fulfill({ status: 200, contentType: 'application/javascript', body: '' });
+-  });
+-
+   await context.route('https://fonts.googleapis.com/**', async (route) => {
+     await route.fulfill({ status: 200, contentType: 'text/css', body: '' });
+   });
+diff --git a/esbuild.dev.js b/esbuild.dev.js
+index 114c367b..6d2cd3d9 100644
+--- a/esbuild.dev.js
++++ b/esbuild.dev.js
+@@ -112,8 +112,6 @@ function generateConfigJs() {
+   const configContent = `window.__APP_CONFIG__ = {
+   SUPABASE_URL: ${JSON.stringify(process.env.SUPABASE_URL || '')},
+   SUPABASE_ANON_KEY: ${JSON.stringify(process.env.SUPABASE_ANON_KEY || '')},
+-  GOOGLE_API_KEY: ${JSON.stringify(process.env.GOOGLE_API_KEY || '')},
+-  GOOGLE_CLIENT_ID: ${JSON.stringify(process.env.GOOGLE_CLIENT_ID || '')},
+   BFF_URL: ${JSON.stringify(process.env.BFF_URL || '')},
+   K_REVISION: ${JSON.stringify(process.env.K_REVISION || 'dev')},
+   AUTH_SELF_SERVICE_SIGNUP_ENABLED: ${JSON.stringify(process.env.AUTH_SELF_SERVICE_SIGNUP_ENABLED || '')},
+diff --git a/index.html b/index.html
+index 4031f63b..86349189 100644
+--- a/index.html
++++ b/index.html
+@@ -9,8 +9,6 @@
+     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@24,400,0,0" />
+     <link rel="stylesheet" href="/dist/index.css" />
+-    <script src="https://apis.google.com/js/api.js" async defer></script>
+-    <script src="https://accounts.google.com/gsi/client" async defer></script>
+     <script src="/dist/config.js"></script>
+ </head>
+   <body>
+diff --git a/index.tsx b/index.tsx
+index 6e6de5c5..a4b3fe86 100644
+--- a/index.tsx
++++ b/index.tsx
+@@ -34,8 +34,6 @@ import { startWebVitals } from './components/observability/webVitals';
+ interface AppConfig {
+     SUPABASE_URL: string;
+     SUPABASE_ANON_KEY: string;
+-    GOOGLE_API_KEY?: string;
+-    GOOGLE_CLIENT_ID?: string;
+     BFF_URL?: string;
+     AUTH_SELF_SERVICE_SIGNUP_ENABLED?: string;
+     // Web Vitals RUM (#542). See components/types/api.ts AppConfig.
+@@ -218,8 +216,6 @@ const App = () => {
+         });
+         return {
+             supabase: supabaseClient as any,
+-            googleApiKey: appConfig.GOOGLE_API_KEY,
+-            googleClientId: appConfig.GOOGLE_CLIENT_ID,
+             config: {},
+         };
+     });
+diff --git a/scripts/deploy-cloud-run.sh b/scripts/deploy-cloud-run.sh
+index 104ece24..c373be54 100755
+--- a/scripts/deploy-cloud-run.sh
++++ b/scripts/deploy-cloud-run.sh
+@@ -14,8 +14,7 @@ fi
+ 
+ # Dedicated runtime service account for the SPA static server.  Holds
+ # only secretmanager.secretAccessor on the secrets the SPA actually
+-# reads (SUPABASE_URL, SUPABASE_ANON_KEY, GOOGLE_API_KEY,
+-# GOOGLE_CLIENT_ID) — NOT roles/editor and NOT the BFF's
++# reads (SUPABASE_URL, SUPABASE_ANON_KEY) — NOT roles/editor and NOT the BFF's
+ # SUPABASE_SERVICE_ROLE_KEY.  Without this flag Cloud Run binds the
+ # default Compute SA, which carries roles/editor project-wide and
+ # turns any future SSRF/RCE in the static server into project takeover
+@@ -149,7 +148,7 @@ gcloud run deploy "${SERVICE_NAME}" \
+   --timeout=300 \
+   --startup-probe=httpGet.path=/health,httpGet.port=8080,initialDelaySeconds=0,timeoutSeconds=1,periodSeconds=5,failureThreshold=3 \
+   --liveness-probe=httpGet.path=/health,httpGet.port=8080,periodSeconds=30,failureThreshold=3 \
+-  --set-secrets=SUPABASE_URL=SUPABASE_URL:latest,SUPABASE_ANON_KEY=SUPABASE_ANON_KEY:latest,GOOGLE_API_KEY=GOOGLE_API_KEY:latest,GOOGLE_CLIENT_ID=GOOGLE_CLIENT_ID:latest \
++  --set-secrets=SUPABASE_URL=SUPABASE_URL:latest,SUPABASE_ANON_KEY=SUPABASE_ANON_KEY:latest \
+   --set-env-vars="BFF_URL=${BFF_URL:-https://bff.strosnider.com},WEB_VITALS_ENABLED=${WEB_VITALS_ENABLED},WEB_VITALS_SAMPLE_RATE=${WEB_VITALS_SAMPLE_RATE},AUTH_SELF_SERVICE_SIGNUP_ENABLED=${AUTH_SELF_SERVICE_SIGNUP_ENABLED}"
+ 
+ # Web Vitals RUM (#542): record the SPA's current + previous revision
+diff --git a/scripts/lhci/start-app.cjs b/scripts/lhci/start-app.cjs
+index a83347e8..6ce180a9 100644
+--- a/scripts/lhci/start-app.cjs
++++ b/scripts/lhci/start-app.cjs
+@@ -46,8 +46,6 @@ const writeRuntimeConfig = () => {
+   const cfg = {
+     SUPABASE_URL: process.env.SUPABASE_URL,
+     SUPABASE_ANON_KEY: process.env.SUPABASE_ANON_KEY,
+-    GOOGLE_API_KEY: process.env.GOOGLE_API_KEY || '',
+-    GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID || '',
+     // BFF_URL deliberately empty — see round-4 finding #20 in
+     // Documentation/plans/draft/541_lighthouse_ci_gate.md.  The
+     // static-server CSP at server/static.cjs:43 doesn't allow
+diff --git a/scripts/provision-runtime-service-accounts.sh b/scripts/provision-runtime-service-accounts.sh
+index a99c7576..8d454306 100755
+--- a/scripts/provision-runtime-service-accounts.sh
++++ b/scripts/provision-runtime-service-accounts.sh
+@@ -42,7 +42,7 @@ BFF_SA_EMAIL="${BFF_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
+ # The SPA never needs SUPABASE_SERVICE_ROLE_KEY (only the BFF does);
+ # splitting accessor membership preserves the principle of least
+ # privilege if either service is later compromised.
+-SPA_SECRETS=(SUPABASE_URL SUPABASE_ANON_KEY GOOGLE_API_KEY GOOGLE_CLIENT_ID)
++SPA_SECRETS=(SUPABASE_URL SUPABASE_ANON_KEY)
+ BFF_SECRETS=(SUPABASE_URL SUPABASE_ANON_KEY SUPABASE_SERVICE_ROLE_KEY)
+ 
+ create_sa() {
+diff --git a/server/__tests__/static.p2-coverage.test.cjs b/server/__tests__/static.p2-coverage.test.cjs
+index 9ef4e935..20a83169 100644
+--- a/server/__tests__/static.p2-coverage.test.cjs
++++ b/server/__tests__/static.p2-coverage.test.cjs
+@@ -38,8 +38,6 @@ const { createStaticServer } = require('../static.cjs');
+ const CONFIG_KEYS = [
+   'SUPABASE_URL',
+   'SUPABASE_ANON_KEY',
+-  'GOOGLE_API_KEY',
+-  'GOOGLE_CLIENT_ID',
+   'BFF_URL',
+   'AUTH_SELF_SERVICE_SIGNUP_ENABLED',
+   'WEB_VITALS_ENABLED',
+@@ -55,8 +53,6 @@ const synthesizeConfig = (env, outPath) => {
+     const cfg = {
+       SUPABASE_URL: process.env.SUPABASE_URL || '',
+       SUPABASE_ANON_KEY: process.env.SUPABASE_ANON_KEY || '',
+-      GOOGLE_API_KEY: process.env.GOOGLE_API_KEY || '',
+-      GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID || '',
+       BFF_URL: process.env.BFF_URL || '',
+       AUTH_SELF_SERVICE_SIGNUP_ENABLED: process.env.AUTH_SELF_SERVICE_SIGNUP_ENABLED || '',
+       WEB_VITALS_ENABLED: process.env.WEB_VITALS_ENABLED || '',
+@@ -143,8 +139,6 @@ describe('server/static.cjs — P2 audit coverage (PR #39 follow-up)', () => {
+         PATH: process.env.PATH,
+         SUPABASE_URL: 'https://test.supabase.co',
+         SUPABASE_ANON_KEY: 'anon-key-123',
+-        GOOGLE_API_KEY: 'google-api-456',
+-        GOOGLE_CLIENT_ID: 'client-id-789.apps.googleusercontent.com',
+         BFF_URL: 'https://bff.example.com',
+         K_REVISION: 'service-00042-abc',
+         AUTH_SELF_SERVICE_SIGNUP_ENABLED: 'false',
+@@ -171,8 +165,6 @@ describe('server/static.cjs — P2 audit coverage (PR #39 follow-up)', () => {
+ 
+         expect(payload.SUPABASE_URL).toBe(env.SUPABASE_URL);
+         expect(payload.SUPABASE_ANON_KEY).toBe(env.SUPABASE_ANON_KEY);
+-        expect(payload.GOOGLE_API_KEY).toBe(env.GOOGLE_API_KEY);
+-        expect(payload.GOOGLE_CLIENT_ID).toBe(env.GOOGLE_CLIENT_ID);
+         expect(payload.BFF_URL).toBe(env.BFF_URL);
+         expect(payload.AUTH_SELF_SERVICE_SIGNUP_ENABLED).toBe(env.AUTH_SELF_SERVICE_SIGNUP_ENABLED);
+         expect(payload.WEB_VITALS_ENABLED).toBe(env.WEB_VITALS_ENABLED);
+diff --git a/server/__tests__/static.test.cjs b/server/__tests__/static.test.cjs
+index f3f1b5cb..268088e6 100644
+--- a/server/__tests__/static.test.cjs
++++ b/server/__tests__/static.test.cjs
+@@ -180,7 +180,7 @@ describe('createStaticServer', () => {
+     expect(csp).toContain('https://*.supabase.co');
+     expect(csp).not.toContain("'unsafe-eval'");
+     const scriptDirective = csp.split(';').map((part) => part.trim()).find((part) => part.startsWith('script-src'));
+-    expect(scriptDirective).toBe("script-src 'self' https://apis.google.com https://accounts.google.com");
++    expect(scriptDirective).toBe("script-src 'self'");
+     // 'self' in frame-src lets the SPA embed its own asset-workflow-*.html
+     // guides via iframe in the inline Help viewer.
+     expect(csp).toMatch(/frame-src[^;]*'self'/);
+diff --git a/server/entrypoint.sh b/server/entrypoint.sh
+index 720c4cf3..fc8c764a 100755
+--- a/server/entrypoint.sh
++++ b/server/entrypoint.sh
+@@ -8,8 +8,6 @@ node -e "
+ const cfg = {
+   SUPABASE_URL: process.env.SUPABASE_URL || '',
+   SUPABASE_ANON_KEY: process.env.SUPABASE_ANON_KEY || '',
+-  GOOGLE_API_KEY: process.env.GOOGLE_API_KEY || '',
+-  GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID || '',
+   BFF_URL: process.env.BFF_URL || '',
+   // Production default is closed enrollment.  Development/staging can
+   // opt back into the legacy signup form by setting this to 'true'.
+diff --git a/server/static.cjs b/server/static.cjs
+index 4475abcc..79524bf5 100644
+--- a/server/static.cjs
++++ b/server/static.cjs
+@@ -110,18 +110,16 @@ const buildSecurityHeaders = () => ({
+   'Cross-Origin-Opener-Policy': 'same-origin',
+   'Content-Security-Policy': [
+     "default-src 'self'",
+-    "script-src 'self' https://apis.google.com https://accounts.google.com",
+-    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://accounts.google.com",
++    "script-src 'self'",
++    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+     "img-src 'self' data: https:",
+     [
+       "connect-src 'self'",
+       ...getSupabaseConnectSources(),
+-      'https://apis.google.com',
+-      'https://accounts.google.com',
+       ...getBffConnectSources(),
+     ].join(' '),
+     "font-src 'self' https://fonts.gstatic.com",
+-    "frame-src 'self' https://accounts.google.com",
++    "frame-src 'self'",
+     "frame-ancestors 'none'",
+     "object-src 'none'",
+     "base-uri 'self'",
